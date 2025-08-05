@@ -186,6 +186,8 @@ def compute_grpo_outcome_advantage(
 
     return scores, scores
 
+
+
 def compute_loop_outcome_advantage(token_level_rewards: torch.Tensor,
                                    eos_mask: torch.Tensor,
                                    index: torch.Tensor):
@@ -278,6 +280,162 @@ def compute_grpo_passk_outcome_advantage(
             advantages[i_max] = advantage
 
     advantages = advantages.unsqueeze(-1) * response_mask
+    return advantages, advantages
+
+def compute_grpo_outcome_advantage_token(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+):
+    """
+    Compute token-level advantages for Pass@k using a GRPO-style outcome reward formulation.
+    Only the best response per group gets non-zero advantages: token_rewards_best - mean(token_rewards_others).
+    Implemented as described in https://arxiv.org/abs/2503.19595.
+    
+    Args:
+        token_level_rewards: (bs, response_length) - rewards for each token
+        response_mask: (bs, response_length) - mask indicating valid tokens
+        index: (bs,) → group ID per sample
+        epsilon: float for numerical stability
+        norm_adv_by_std_in_grpo: if True, normalize advantage by std within group
+        
+    Returns:
+        advantages: (bs, response_length) - token-level advantages
+        returns: (bs, response_length) - same as advantages in this formulation
+    """
+    bs, seq_len = token_level_rewards.shape
+    advantages = torch.zeros_like(token_level_rewards)
+    
+    # Group samples by index
+    id2indices = defaultdict(list)
+    for i in range(bs):
+        idx = index[i]
+        id2indices[idx].append(i)
+    
+    with torch.no_grad():
+        # Process each group
+        for group_idx, sample_indices in id2indices.items():
+            if len(sample_indices) < 2:
+                raise ValueError(f"Pass@k requires at least 2 samples per group. Got {len(sample_indices)} for group {group_idx}.")
+            
+            # Get token rewards for all samples in this group
+            group_token_rewards = token_level_rewards[sample_indices]  # (k, seq_len)
+            group_response_mask = response_mask[sample_indices]  # (k, seq_len)
+            
+            # Compute response-level scores to determine best and second-best
+            group_scores = (group_token_rewards * group_response_mask).sum(dim=-1)  # (k,)
+            
+            # Find best response
+            best_idx = torch.argmax(group_scores).item()
+            
+            # Get the actual sample index in the original batch
+            best_sample_idx = sample_indices[best_idx]
+            
+            # Get all other (non-best) responses in the group
+            other_indices = [i for i in range(len(sample_indices)) if i != best_idx]
+            other_token_rewards = group_token_rewards[other_indices]  # (k-1, seq_len)
+            other_response_mask = group_response_mask[other_indices]  # (k-1, seq_len)
+            
+            # Compute mean of other trajectories at each token position
+            # Only average over valid (non-masked) tokens at each position
+            valid_other_rewards = other_token_rewards * other_response_mask  # (k-1, seq_len)
+            valid_counts = other_response_mask.sum(dim=0)  # (seq_len,) - count of valid responses per position
+            
+            # Avoid division by zero - if no valid responses at a position, use 0
+            mean_other_rewards = torch.where(
+                valid_counts > 0,
+                valid_other_rewards.sum(dim=0) / valid_counts,
+                torch.zeros_like(valid_counts, dtype=valid_other_rewards.dtype)
+            )  # (seq_len,)
+            
+            # Compute token-level advantages: r_best - mean(r_others) for each token position
+            token_advantages = (token_level_rewards[best_sample_idx] - mean_other_rewards)  # (seq_len,)
+            
+            # Normalize by group standard deviation if requested
+            if norm_adv_by_std_in_grpo:
+                # Compute std across all tokens in the group (excluding masked tokens)
+                valid_rewards = group_token_rewards * group_response_mask
+                valid_rewards_flat = valid_rewards[group_response_mask.bool()]
+                if valid_rewards_flat.numel() > 1:
+                    std = torch.std(valid_rewards_flat)
+                    token_advantages = token_advantages / (std + epsilon)
+            
+            # Only assign advantages to the best response, apply mask
+            advantages[best_sample_idx] = token_advantages * response_mask[best_sample_idx]
+    
+    return advantages, advantages
+
+def compute_grpo_passk_outcome_advantage_token_estimation(
+    token_level_rewards: torch.Tensor,
+    response_mask: torch.Tensor,
+    index: np.ndarray,
+    epsilon: float = 1e-6,
+    norm_adv_by_std_in_grpo: bool = True,
+):
+    """
+    Compute token-level advantages for Pass@k using a GRPO-style outcome reward formulation.
+    Only the best response per group gets non-zero advantages: token_rewards_max - token_rewards_second_max.
+    Implemented as described in https://arxiv.org/abs/2503.19595.
+    
+    Args:
+        token_level_rewards: (bs, response_length) - rewards for each token
+        response_mask: (bs, response_length) - mask indicating valid tokens
+        index: (bs,) → group ID per sample
+        epsilon: float for numerical stability
+        norm_adv_by_std_in_grpo: if True, normalize advantage by std within group
+        
+    Returns:
+        advantages: (bs, response_length) - token-level advantages
+        returns: (bs, response_length) - same as advantages in this formulation
+    """
+    bs, seq_len = token_level_rewards.shape
+    advantages = torch.zeros_like(token_level_rewards)
+    
+    # Group samples by index
+    id2indices = defaultdict(list)
+    for i in range(bs):
+        idx = index[i]
+        id2indices[idx].append(i)
+    
+    with torch.no_grad():
+        # Process each group
+        for group_idx, sample_indices in id2indices.items():
+            if len(sample_indices) < 2:
+                raise ValueError(f"Pass@k requires at least 2 samples per group. Got {len(sample_indices)} for group {group_idx}.")
+            
+            # Get token rewards for all samples in this group
+            group_token_rewards = token_level_rewards[sample_indices]  # (k, seq_len)
+            group_response_mask = response_mask[sample_indices]  # (k, seq_len)
+            
+            # Compute response-level scores to determine best and second-best
+            group_scores = (group_token_rewards * group_response_mask).sum(dim=-1)  # (k,)
+            
+            # Find top 2 responses
+            topk_values, topk_indices = torch.topk(group_scores, 2)
+            best_idx, second_best_idx = topk_indices[0].item(), topk_indices[1].item()
+            
+            # Get the actual sample indices in the original batch
+            best_sample_idx = sample_indices[best_idx]
+            second_best_sample_idx = sample_indices[second_best_idx]
+            
+            # Compute token-level advantages: r_max - r_second_max for each token position
+            token_advantages = (token_level_rewards[best_sample_idx] - 
+                              token_level_rewards[second_best_sample_idx])  # (seq_len,)
+            
+            # Normalize by group standard deviation if requested
+            if norm_adv_by_std_in_grpo:
+                # Compute std across all tokens in the group (excluding masked tokens)
+                valid_rewards = group_token_rewards * group_response_mask
+                valid_rewards_flat = valid_rewards[group_response_mask.bool()]
+                if valid_rewards_flat.numel() > 1:
+                    std = torch.std(valid_rewards_flat)
+                    token_advantages = token_advantages / (std + epsilon)
+            
+            # Only assign advantages to the best response, apply mask
+            advantages[best_sample_idx] = token_advantages * response_mask[best_sample_idx]
+    
     return advantages, advantages
 
 
